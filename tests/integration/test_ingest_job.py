@@ -14,6 +14,9 @@ from founderdesk.db.session import make_engine, make_sessionmaker
 async def session(database_url):
     engine = make_engine(Settings(app_env="ci", database_url=database_url, _env_file=None))
     async with make_sessionmaker(engine)() as db:
+        await db.execute(Chunk.__table__.delete())
+        await db.execute(Page.__table__.delete())
+        await db.execute(Document.__table__.delete())
         await db.execute(IngestItem.__table__.delete())
         await db.execute(IngestJob.__table__.delete())
         await db.commit()
@@ -123,15 +126,15 @@ async def test_chunks_stored_and_idempotent(session, document):
     await replace(session, document.id, "structure", pieces)
     await session.commit()
 
-    chunks = await session.scalars(select(Chunk).where(Chunk.document_id == document.id))
-    assert len(list(chunks)) >= 1
+    chunks = list(await session.scalars(select(Chunk).where(Chunk.document_id == document.id)))
+    assert len(chunks) >= 1
 
     # Run replace again: no duplicates
     await replace(session, document.id, "structure", pieces)
     await session.commit()
 
-    chunks2 = await session.scalars(select(Chunk).where(Chunk.document_id == document.id))
-    assert len(list(chunks2)) == len(list(chunks))
+    chunks2 = list(await session.scalars(select(Chunk).where(Chunk.document_id == document.id)))
+    assert len(chunks2) == len(chunks)
 
 
 async def test_chunk_stats(session, document):

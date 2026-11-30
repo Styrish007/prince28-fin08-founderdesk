@@ -1,6 +1,7 @@
 """Chunk store tests against a real Postgres: 4 tests for the chunks table."""
 
 import pytest
+from sqlalchemy import select
 
 from founderdesk.config import Settings
 from founderdesk.db.chunks import chunk_metadata, replace, stats
@@ -39,7 +40,7 @@ async def test_chunk_metadata_returns_document_fields(document):
     """chunk_metadata() copies document fields but drops bookkeeping keys."""
     meta = chunk_metadata(document)
     assert meta["source"] == "test"
-    assert meta["parser"] not in meta or meta.get("parser") is None  # bookkeeping dropped
+    assert "parser" not in meta  # bookkeeping dropped
     assert meta.get("extract") is None  # bookkeeping dropped
 
 
@@ -48,9 +49,7 @@ async def test_replace_empty_pieces_no_error(session, document):
     await replace(session, document.id, "structure", [])
     await session.commit()
 
-    chunks = await session.scalars(
-        __import__("sqlalchemy").select(Chunk).where(Chunk.document_id == document.id)
-    )
+    chunks = await session.scalars(select(Chunk).where(Chunk.document_id == document.id))
     assert len(list(chunks)) == 0
 
 
