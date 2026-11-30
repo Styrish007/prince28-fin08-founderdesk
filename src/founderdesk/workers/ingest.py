@@ -2,10 +2,15 @@
 
 A job can run twice (the worker died, or a retry). That is safe, because every step first
 checks what is already in the database: a document is identified by its content hash.
+
+After parse and store, the document is chunked (idempotent). Extraction follows: if it
+fails, the document is still chunked and searchable, only then set aside. When extraction
+succeeds on a later retry, chunk metadata is refreshed from the enriched record.
 """
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from datetime import UTC, datetime
@@ -17,8 +22,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from founderdesk.config import get_settings
+from founderdesk.db.chunks import refresh_metadata
+from founderdesk.db.chunks import replace as replace_chunks
 from founderdesk.db.models import Document
 from founderdesk.db.session import make_engine, make_sessionmaker
+from founderdesk.ingest.chunk import chunk_pages
 from founderdesk.ingest.fetch import HostGate, Manifest, Robots, fetch_one
 from founderdesk.ingest.parse import ParseError, parse_file
 from founderdesk.ingest.store import document_id, save_document
@@ -113,6 +121,22 @@ async def process(item_id: int, item_path: str, session: AsyncSession) -> None:
     }
     await save_document(session, record, parsed)
 
+    # Re-fetch the document now that it is committed, to get its id.
+    document = await session.scalar(select(Document).where(Document.external_id == external_id))
+    if document is None:
+        raise Permanent("chunk: document not found after save")
+
+    # Chunk the document (idempotent, always runs even if extraction later fails).
+    settings = get_settings()
+    pages = [(p.page_no, p.text, list(p.headings)) for p in parsed.pages]
+    pieces = chunk_pages(
+        pages,
+        strategy=settings.chunk_strategy,
+        size=settings.chunk_tokens,
+        overlap=settings.chunk_overlap,
+    )
+    await replace_chunks(session, document.id, settings.chunk_strategy, pieces)
+
     # Extract unless its record is current.
     await pace()
     prompt_path = Path("prompts/extract_v1.md")
@@ -131,9 +155,8 @@ async def process(item_id: int, item_path: str, session: AsyncSession) -> None:
             response_format={"type": "json_object"},
         )
     except Exception as exc:
+        # Extraction failed: document is still chunked and searchable, only then set aside.
         raise Permanent(f"extract: {exc}") from exc
-
-    import json
 
     try:
         data = json.loads(reply.text)
@@ -147,7 +170,10 @@ async def process(item_id: int, item_path: str, session: AsyncSession) -> None:
     except Exception as exc:
         raise Permanent(f"extract: validation failed: {exc}") from exc
 
+    # Extraction succeeded: update the document and refresh chunk metadata.
+    record["metadata"] = data
     await save_document(session, record, parsed)
+    await refresh_metadata(session, document, settings.chunk_strategy)
 
 
 async def ingest_document(ctx, item_id: int) -> None:

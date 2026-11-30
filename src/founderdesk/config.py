@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     # Job lock: a job silent for 60 seconds is offered again.
     ingest_job_timeout: int = 60
 
+    # Chunking: fixed windows or structure-aware sections, with token limits.
+    chunk_strategy: str = "structure"
+    chunk_tokens: int = 400
+    chunk_overlap: int = 40
+
     # The worker runs inside the API on Render (free plan has no worker service).
     # Stays false on your laptop.
     worker_in_api: bool = False
