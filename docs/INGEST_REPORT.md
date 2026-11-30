@@ -1,3 +1,4 @@
+<!-- generated:start -->
 # LLM Ingestion Report
 
 Generated: 2026-11-27 09:50:10 UTC
