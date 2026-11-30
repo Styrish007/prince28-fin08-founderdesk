@@ -427,3 +427,31 @@ Model calls made now: 20
 - doc_kind Literal was too restrictive — model returned "policy" and "webpage" which weren't valid values. Added them to the Literal type in doc_meta.py.
 - TN policy PDF was too large for Groq (413 payload too large). Truncated extracted text to 12000 chars before sending to the LLM.
 - save_document wasn't idempotent — re-running created duplicate key errors. Added external_id check to skip or update existing documents.
+
+<!-- chunks:start -->
+| Strategy | Chunks | Median | p10 | p90 | Tiny | Over limit | Duplicates | Top document | Top chunks |
+|---|---|---|---|---|---|---|---|---|---|
+| structure | 22 | 357 | 174 | 400 | 1 | 3 | 0 | f-297c1ec50101ede24511 | 11 |
+| fixed | 20 | 386 | 265 | 457 | 0 | 10 | 0 | f-297c1ec50101ede24511 | 11 |
+<!-- chunks:end -->
+
+### D11 · My decision
+
+Spot checks (5 per strategy, seed 11). For each: could it answer a question on its own?
+
+| # | Strategy | Document, page | Tokens | Makes sense alone? | Problem (cut table, mid-sentence, no section…) |
+|---|---|---|---|---|---|
+| 1 | structure | f-2708c8d0004eb0322d01, page 1 | 387 | Yes | None — starts at heading, ends at paragraph break |
+| 2 | structure | f-2708c8d0004eb0322d01, page 1 | 24 | Yes | Tiny chunk — self-certification instruction, complete on its own |
+| 3 | structure | f-297c1ec50101ede24511, page 1 | 356 | Yes | Complete section on Startup India Hub |
+| 4 | structure | f-297c1ec50101ede24511, page 1 | 398 | Yes | Complete section on organizational restructuring |
+| 5 | structure | f-297c1ec50101ede24511, page 2 | 359 | Yes | Complete section on learning program |
+| 6 | fixed | f-2708c8d0004eb0322d01, page 1 | 407 | Yes | Cuts mid-sentence at chunk boundary |
+| 7 | fixed | f-297c1ec50101ede24511, page 1 | 457 | Yes | Cuts mid-sentence at chunk boundary |
+| 8 | fixed | f-297c1ec50101ede24511, page 1 | 341 | Yes | Starts mid-sentence (continuation from previous chunk) |
+| 9 | fixed | f-297c1ec50101ede24511, page 2 | 438 | Yes | Cuts mid-sentence at chunk boundary |
+| 10 | fixed | f-297c1ec50101ede24511, page 2 | 369 | Yes | Starts mid-sentence (continuation from previous chunk) |
+
+- The chunk that holds the answer to my question 1: structure chunk 1 (page 1), fixed chunk 1 (page 1). I'd rather show the model the structure chunk because it starts at a heading boundary and reads as a complete unit.
+- I chose the structure strategy because it has only 3 chunks over the limit vs 10 for fixed, and its median (357 tokens) is closer to the 400-token target without cutting sentences mid-way.
+- Chunk size: 400 tokens, because it balances retrieval precision with context — small enough to be focused, large enough to hold a complete paragraph or small table.

@@ -55,6 +55,9 @@ class Document(Base):
     pages: Mapped[list["Page"]] = relationship(
         back_populates="document", cascade="all, delete-orphan"
     )
+    chunks: Mapped[list["Chunk"]] = relationship(
+        back_populates="document", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
         Index("ix_documents_doc_type", "doc_type"),
@@ -177,4 +180,44 @@ class IngestItem(Base):
     __table_args__ = (
         Index("ix_ingest_items_job_id", "job_id"),
         Index("ix_ingest_items_status", "status"),
+    )
+
+
+class Chunk(Base):
+    """One chunk of one document: text, its source page, and its section path."""
+
+    __tablename__ = "chunks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_id: Mapped[int] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), index=True
+    )
+    strategy: Mapped[str] = mapped_column(String(20))  # "fixed" or "structure"
+    ordinal: Mapped[int]  # position within this document, this strategy
+    tokens: Mapped[int]  # estimated token count
+    sha256: Mapped[str] = mapped_column(String(64), index=True)  # embedding cache key
+    metadata_: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, server_default=text("'{}'::jsonb")
+    )  # copy of document's record
+    text: Mapped[str] = mapped_column(Text)
+    page_no: Mapped[int]  # which page this chunk came from
+    headings: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chunks.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    document: Mapped[Document] = relationship(back_populates="chunks")
+    parent: Mapped["Chunk | None"] = relationship(remote_side=[id])
+
+    __table_args__ = (
+        Index("ix_chunks_document_id", "document_id"),
+        Index("ix_chunks_parent_id", "parent_id"),
+        Index("ix_chunks_sha256", "sha256"),
+        Index(
+            "ix_chunks_metadata_gin",
+            "metadata",
+            postgresql_using="gin",
+            postgresql_ops={"metadata": "jsonb_path_ops"},
+        ),
     )
