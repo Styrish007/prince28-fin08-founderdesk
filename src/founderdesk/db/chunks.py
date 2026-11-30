@@ -131,6 +131,6 @@ async def refresh_metadata(session: AsyncSession, document: Document, strategy: 
     await session.execute(
         Chunk.__table__.update()
         .where(Chunk.document_id == document.id, Chunk.strategy == strategy)
-        .values(metadata_=meta)
+        .values(metadata=meta)
     )
     await session.flush()
