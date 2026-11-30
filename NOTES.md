@@ -336,12 +336,14 @@ Two files or lines my coverage report says are never run, and whether they matte
 
 ## D09 · Prompt comparison
 
+<!-- prompts:start -->
 | Version | Correct | Total | Accuracy |
 |---|---|---|---|
 | classify_v1 | 14 | 20 | 70% |
 | classify_v2 | 19 | 20 | 95% |
 | classify_v3 | 18 | 20 | 90% |
 | classify_v4 | 19 | 20 | 95% |
+<!-- prompts:end -->
 
 Model calls made now: 20
 (the rest came from the cache) -> table in NOTES.md
