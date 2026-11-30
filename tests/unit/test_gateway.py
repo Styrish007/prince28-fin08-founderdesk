@@ -192,6 +192,8 @@ def test_gateway_no_providers_raises():
     settings = Settings(
         app_env="ci",
         database_url="postgresql://localhost:5432/unused",
+        gemini_api_key="",
+        groq_api_key="",
         _env_file=None,
     )
     gw = LLMGateway(settings)
