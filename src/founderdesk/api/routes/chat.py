@@ -1,7 +1,7 @@
 """POST /v1/chat (streaming answers)."""
 
 from fastapi import APIRouter, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from founderdesk.api.deps import GatewayDep
@@ -14,6 +14,7 @@ MAX_MESSAGE_LENGTH = 4000
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_LENGTH)
+    stream: bool = True
 
 
 def sse(data: dict) -> str:
@@ -28,7 +29,7 @@ async def chat(
     request: Request,
     body: ChatRequest,
     gateway: GatewayDep,
-) -> StreamingResponse:
+):
     """Stream an answer word by word. 200 is sent only after the first piece arrives."""
     system_prompt = request.app.state.system_prompt
     messages = [
@@ -36,6 +37,26 @@ async def chat(
         {"role": "user", "content": body.message},
     ]
     request_id = request.headers.get("X-Request-ID")
+
+    if not body.stream:
+        # Non-streaming: return plain JSON after first piece arrives.
+        try:
+            stream = gateway.stream(messages, request_id=request_id)
+            first = await anext(stream)
+            return JSONResponse(
+                {
+                    "type": "start",
+                    "text": first,
+                    "provider": gateway.last_provider,
+                    "model": gateway.last_model,
+                    "fallback": gateway.last_fallback_used,
+                }
+            )
+        except LLMUnavailable as exc:
+            return JSONResponse(
+                {"type": "error", "detail": str(exc)},
+                status_code=503,
+            )
 
     async def event_stream():
         try:
