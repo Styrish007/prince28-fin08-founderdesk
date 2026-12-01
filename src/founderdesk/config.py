@@ -52,10 +52,21 @@ class Settings(BaseSettings):
     # Job lock: a job silent for 60 seconds is offered again.
     ingest_job_timeout: int = 60
 
+    # How many times a job may start before giving up permanently.
+    ingest_max_tries: int = 3
+
     # Chunking: fixed windows or structure-aware sections, with token limits.
     chunk_strategy: str = "structure"
     chunk_tokens: int = 400
     chunk_overlap: int = 40
+
+    # Embeddings (Day 12). The Gemini key is used unless EMBED_API_KEY is set.
+    embed_model: str = "gemini-embedding-001"
+    embed_dims: int = 768  # the model makes 3072 numbers; we keep the first 768
+    embed_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    embed_api_key: str = ""
+    embed_batch: int = 16  # texts per request
+    embed_tpm: int = 25000  # tokens a minute (the free limit is a little higher)
 
     # The worker runs inside the API on Render (free plan has no worker service).
     # Stays false on your laptop.

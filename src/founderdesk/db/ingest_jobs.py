@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from founderdesk.db.models import IngestItem, IngestJob
+from founderdesk.db.models import Document, IngestItem, IngestJob, ParseFailure
 
 
 class IngestJobRepository:
@@ -134,3 +134,89 @@ class IngestJobRepository:
         for status, count in rows:
             counts[status] = count or 0
         return counts
+
+
+class IngestRepository:
+    """Repository wrapper around ingest jobs and items."""
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def create(self, records: list[dict]) -> tuple[str, list[int]]:
+        """Create a job and items for each record. Returns (job_id, item_ids)."""
+        job_id = f"job-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}"
+        job = IngestJob(id=job_id, status="queued", items_total=len(records))
+        self.session.add(job)
+        await self.session.flush()
+        item_ids = []
+        for record in records:
+            item = IngestItem(
+                job_id=job_id,
+                path=record.get("path", ""),
+                via=record.get("via", "http"),
+                status="queued",
+                error=record.get("error"),
+            )
+            self.session.add(item)
+            await self.session.flush()
+            item_ids.append(item.id)
+        await self.session.commit()
+        return job_id, item_ids
+
+    async def progress(self, job_id: str) -> dict:
+        """Return progress summary for a job."""
+        job = await self.get_job(job_id)
+        if job is None:
+            return {"status": "not_found", "counts": {}, "pages": 0, "dead_letter": []}
+        counts = await self.item_counts(job_id)
+        total = counts.get("done", 0) + counts.get("failed", 0) + counts.get("skipped", 0)
+        status = job.status
+        if total == job.items_total:
+            status = "finished"
+        pages = 0
+        # Count pages from documents
+        items_rows = await self.session.scalars(
+            select(IngestItem).where(IngestItem.job_id == job_id)
+        )
+        items_list = list(items_rows)
+        for item in items_list:
+            doc = await self.session.get(Document, item.id)
+            if doc:
+                pages += int(doc.metadata_.get("pages", 0) or 0)
+        dead_letter = []
+        for item in items_list:
+            if item.status == "failed":
+                dead_letter.append({"attempts": item.attempts or 0, "error": item.error or ""})
+        return {
+            "status": status,
+            "counts": counts,
+            "pages": pages,
+            "dead_letter": dead_letter,
+        }
+
+    async def known_ids(self) -> list[str]:
+        """Return all known document external IDs."""
+        rows = await self.session.scalars(select(Document.external_id))
+        return list(rows)
+
+    async def failed_records(self) -> list[dict]:
+        """Return all parse failure records."""
+        rows = await self.session.scalars(select(ParseFailure))
+        return [
+            {
+                "path": row.path,
+                "reason": row.reason,
+                "detail": row.detail or "",
+                "attempts": row.attempts or 0,
+            }
+            for row in rows
+        ]
+
+    async def open_item_ids(self) -> list[int]:
+        """Return IDs of items that are queued or running."""
+        rows = await self.session.scalars(
+            select(IngestItem.id).where(
+                (IngestItem.status == "queued") | (IngestItem.status == "running")
+            )
+        )
+        return list(rows)

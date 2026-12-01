@@ -13,8 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from founderdesk.db.models import Document, Page
 from founderdesk.llm.classify import latest_version
-from founderdesk.llm.doc_meta import DocMeta
-from founderdesk.llm.gateway import LLMGateway, LLMUnavailable
+from founderdesk.llm.gateway import LLMGateway
 
 logger = logging.getLogger("founderdesk.llm.extract")
 
@@ -48,49 +47,50 @@ def _parse_json(text: str) -> dict | None:
 MAX_TEXT_CHARS = 12000  # truncate long documents to avoid provider payload limits
 
 
+class ExtractResult:
+    def __init__(self, record=None, errors=None):
+        self.record = record
+        self.errors = errors or []
+
+
+async def document_text(session: AsyncSession, document: Document, chars: int) -> str:
+    """Get concatenated page text for a document, truncated to ``chars`` characters."""
+    pages = await session.scalars(
+        select(Page).where(Page.document_id == document.id).order_by(Page.page_no)
+    )
+    text = "\n".join(p.text for p in pages)
+    return text[:MAX_TEXT_CHARS] if len(text) > MAX_TEXT_CHARS else text
+
+
 async def extract(
     gateway: LLMGateway,
-    document_text: str,
+    schema: type,
     prompt: str,
-) -> DocMeta | None:
-    """Extract metadata from document text.
-
-    Sends the prompt + document text, parses the JSON reply, validates against
-    ``DocMeta``. On failure, sends back with the reason and retries (up to
-    ``MAX_ATTEMPTS``). Returns ``None`` if all attempts fail.
-    """
-
-    # Truncate very long documents to avoid provider payload limits.
-    text = document_text[:MAX_TEXT_CHARS] if len(document_text) > MAX_TEXT_CHARS else document_text
-
+    version: str,
+    title: str,
+    text: str,
+) -> ExtractResult:
+    """Extract metadata from document text using the gateway."""
     messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": text},
     ]
+    try:
+        reply = await gateway.generate(messages, response_format={"type": "json_object"})
+    except Exception as exc:
+        return ExtractResult(record=None, errors=[str(exc)])
 
-    for _attempt in range(MAX_ATTEMPTS):
-        try:
-            reply = await gateway.generate(messages, response_format={"type": "json_object"})
-        except LLMUnavailable:
-            return None
+    try:
+        data = json.loads(reply.text)
+    except json.JSONDecodeError:
+        return ExtractResult(record=None, errors=["no JSON in reply"])
 
-        data = _parse_json(reply.text)
-        if data is None:
-            reason = "the reply contains no JSON object"
-        else:
-            try:
-                return DocMeta(**data)
-            except Exception as exc:
-                reason = f"validation failed: {exc}"
+    try:
+        record = schema(**data)
+    except Exception as exc:
+        return ExtractResult(record=None, errors=[f"validation failed: {exc}"])
 
-        messages.append(
-            {
-                "role": "user",
-                "content": f"Rejected: {reason}. Please fix and reply with one JSON object.",
-            }
-        )
-
-    return None
+    return ExtractResult(record=record, errors=[])
 
 
 async def pending(
@@ -118,25 +118,21 @@ async def pending(
 
 async def save(
     session: AsyncSession,
-    document_id: int,
-    record: DocMeta | None,
-    prompt_version: str,
-    error: str | None = None,
+    document: Document,
+    result: ExtractResult,
+    version: str,
 ) -> None:
-    """Merge the extracted record (or failure reason) into document metadata."""
-    doc = await session.get(Document, document_id)
-    if doc is None:
-        return
-
-    meta = dict(doc.metadata_) if doc.metadata_ else {}
-    extract_entry: dict = {"prompt": prompt_version, "ok": record is not None}
-    if record is not None:
-        extract_entry["record"] = record.model_dump()
-    if error is not None:
-        extract_entry["error"] = error
-
-    meta["extract"] = extract_entry
-    doc.metadata_ = meta
+    """Save extraction result to document metadata."""
+    meta = dict(document.metadata_ or {})
+    meta["extract"] = {
+        "prompt": version,
+        "schema": getattr(result.record, "__class__", type(None)).__name__
+        if result.record
+        else None,
+        "record": result.record.model_dump() if result.record else None,
+        "errors": result.errors,
+    }
+    document.metadata_ = meta
     await session.flush()
 
 
@@ -178,7 +174,7 @@ async def run(
                 consecutive_failures = 0
                 await save(session, doc_id, record, prompt_version)
                 logger.info("ok %s %s", doc_id, title)
-        except LLMUnavailable:
+        except Exception:
             stats["failed"] += 1
             consecutive_failures += 1
             await save(session, doc_id, None, prompt_version, error="no model could answer")

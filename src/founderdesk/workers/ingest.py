@@ -1,19 +1,15 @@
-"""One job = one document: get the file, parse it, extract its record, store everything.
+"""One job = one document: get the file, parse it, extract its record, chunk it, embed it.
 
 A job can run twice (the worker died, or a retry). That is safe, because every step first
 checks what is already in the database: a document is identified by its content hash.
-
-After parse and store, the document is chunked (idempotent). Extraction follows: if it
-fails, the document is still chunked and searchable, only then set aside. When extraction
-succeeds on a later retry, chunk metadata is refreshed from the enriched record.
 """
 
 import asyncio
 import hashlib
-import json
 import logging
+import re
+import tempfile
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -21,200 +17,195 @@ from arq import Retry
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from founderdesk.config import get_settings
-from founderdesk.db.chunks import refresh_metadata
-from founderdesk.db.chunks import replace as replace_chunks
-from founderdesk.db.models import Document
-from founderdesk.db.session import make_engine, make_sessionmaker
+from founderdesk.db.chunks import ChunkRepository
+from founderdesk.db.models import Document, IngestItem
 from founderdesk.ingest.chunk import chunk_pages
-from founderdesk.ingest.fetch import HostGate, Manifest, Robots, fetch_one
+from founderdesk.ingest.embed import EmbeddingError, embed_chunks
+from founderdesk.ingest.fetch import RETRYABLE, HostGate, Robots, Source, fetch_one
 from founderdesk.ingest.parse import ParseError, parse_file
-from founderdesk.ingest.store import document_id, save_document
+from founderdesk.ingest.store import document_id, save_document, save_failure
+from founderdesk.llm.extract import document_text, extract, save
 
-logger = logging.getLogger("founderdesk.workers.ingest")
+logger = logging.getLogger("founderdesk.worker")
+GITHUB_BLOB = re.compile(r"^https://github\.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$")
 
 
 class Permanent(Exception):
-    """The error for things that will never work. Goes straight to the dead-letter list."""
-
-    pass
+    """This document will never work, however often we try: no retry, straight to the list."""
 
 
-# Rate limiter: at most ingest_rpm model calls a minute, shared by all jobs of the worker.
-_call_times: list[float] = []
+def plan(
+    records: list[dict], done_ids: set[str], *, source: str = "", limit: int = 0
+) -> list[dict]:
+    """Which manifest records need a job: downloaded, wanted, and not in the database yet."""
+    todo, seen = [], set(done_ids)
+    for record in records:
+        if record.get("status") != "downloaded" or (source and record.get("source") != source):
+            continue
+        doc_id = document_id(record["sha256"])
+        if doc_id in seen:  # already ingested, or the same bytes under a second URL
+            continue
+        seen.add(doc_id)
+        todo.append(record)
+    return todo[:limit] if limit else todo
 
 
-async def pace() -> None:
-    """Wait until a model call slot is free (ingest_rpm per minute)."""
-    settings = get_settings()
-    now = time.monotonic()
-    while _call_times and now - _call_times[0] > 60.0:
-        _call_times.pop(0)
-    if len(_call_times) >= settings.ingest_rpm:
-        wait = 60.0 - (now - _call_times[0])
-        if wait > 0:
-            await asyncio.sleep(wait)
-            now = time.monotonic()
-            while _call_times and now - _call_times[0] > 60.0:
-                _call_times.pop(0)
-    _call_times.append(time.monotonic())
+def raw_url(record: dict) -> str:
+    """Where a worker without your laptop's files can download this document."""
+    match = GITHUB_BLOB.match(record["url"])
+    if record.get("via") == "git" and match and record.get("commit"):
+        return f"https://raw.githubusercontent.com/{match[1]}/{record['commit']}/{match[2]}"
+    return record["url"]
 
 
-async def get_file(record: dict) -> Path:
-    """The file from data/raw/ if it's there; otherwise download it politely."""
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class Pace:
+    """At most `per_minute` passes a minute, shared by all jobs of this worker (backpressure)."""
+
+    def __init__(self, per_minute: float, clock=time.monotonic, sleep=asyncio.sleep) -> None:
+        self._gap, self._clock, self._sleep = 60 / per_minute, clock, sleep
+        self._next = 0.0
+
+    async def wait(self) -> None:
+        now = self._clock()
+        delay = max(0.0, self._next - now)
+        self._next = max(now, self._next) + self._gap
+        if delay:
+            await self._sleep(delay)
+
+
+async def get_file(
+    record: dict, folder: Path, client: httpx.AsyncClient, sleep=asyncio.sleep
+) -> Path:
+    """The file from disk if it is there; otherwise download it into `folder`."""
     path = Path(record["path"])
     if path.is_file():
         return path
-
-    settings = get_settings()
-    async with httpx.AsyncClient(timeout=settings.llm_request_timeout) as client:
-        robots = Robots(client)
-        gate = HostGate(0.5)
-        semaphore = asyncio.Semaphore(1)
-        manifest = Manifest()
-        result = await fetch_one(
-            url=record["url"],
-            source=record["source"],
-            licence=record.get("licence", ""),
-            title=record.get("title", ""),
-            client=client,
-            robots=robots,
-            gate=gate,
-            semaphore=semaphore,
-            manifest=manifest,
-            delay=0.5,
-            max_concurrency=1,
-        )
-        if result.path is None:
-            raise Permanent(f"download: {result.error or 'failed'}")
-        return result.path
-
-
-async def process(item_id: int, item_path: str, session: AsyncSession) -> None:
-    """Get the file, hash it, parse unless the document exists, extract unless current."""
-    # Get the file and hash it to identify the document by content.
-    full_path = await get_file(
-        {"path": item_path, "url": "", "source": "", "licence": "", "title": ""}
+    if record.get("via") == "manual":
+        raise Permanent("downloaded by hand: this file exists only on the laptop that has it")
+    source = Source(raw_url(record), record["source"], record.get("licence") or "unknown")
+    result = await fetch_one(
+        client,
+        source,
+        root=folder,
+        raw_dir=folder / "raw",
+        robots=Robots(client),
+        gate=HostGate(0.5, sleep),
+        slots=asyncio.Semaphore(1),
+        max_attempts=2,
+        sleep=sleep,
     )
-    sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
-    external_id = document_id(sha)
+    if result["status"] == "downloaded":
+        return folder / result["path"]
+    problem = f"download {result['status']}: {result.get('error', '')}"
+    if result["status"] == "blocked" or result.get("http_status") not in {None, *RETRYABLE}:
+        raise Permanent(problem)  # robots.txt, 403, 404: asking again changes nothing
+    raise RuntimeError(problem)  # 5xx, timeout: worth another try later
 
-    # Idempotency: skip if this document already exists.
-    existing = await session.scalar(select(Document).where(Document.external_id == external_id))
-    if existing is not None:
-        return
 
-    # Parse unless the document exists.
-    try:
-        parsed = parse_file(full_path)
-    except ParseError as error:
-        raise Permanent(f"parse: {error.reason}") from error
-
-    # Store the document.
-    record = {
-        "path": item_path,
-        "url": "",
-        "source": "",
-        "licence": "",
-        "title": parsed.title,
-        "sha256": sha,
-    }
-    await save_document(session, record, parsed)
-
-    # Re-fetch the document now that it is committed, to get its id.
-    document = await session.scalar(select(Document).where(Document.external_id == external_id))
-    if document is None:
-        raise Permanent("chunk: document not found after save")
-
-    # Chunk the document (idempotent, always runs even if extraction later fails).
-    settings = get_settings()
-    pages = [(p.page_no, p.text, list(p.headings)) for p in parsed.pages]
-    pieces = chunk_pages(
-        pages,
-        strategy=settings.chunk_strategy,
-        size=settings.chunk_tokens,
-        overlap=settings.chunk_overlap,
-    )
-    await replace_chunks(session, document.id, settings.chunk_strategy, pieces)
-
-    # Extract unless its record is current.
-    await pace()
-    prompt_path = Path("prompts/extract_v1.md")
-    if not prompt_path.is_file():
-        raise Permanent("extract: no prompt file")
-    prompt = prompt_path.read_text(encoding="utf-8")
-    from founderdesk.llm.gateway import LLMGateway
-
-    gateway = LLMGateway(get_settings())
-    try:
-        reply = await gateway.generate(
-            [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": "\n".join(p.text for p in parsed.pages)},
-            ],
-            response_format={"type": "json_object"},
+async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[str, int]:
+    """Do the work for one item. Returns (status, pages). Raises to ask for a retry."""
+    record = dict(item.record)
+    with tempfile.TemporaryDirectory() as folder:
+        path = await get_file(record, Path(folder), ctx["http"])
+        record["sha256"] = await asyncio.to_thread(sha256_of, path)  # what we really have
+        doc_id = document_id(record["sha256"])
+        document = await session.scalar(select(Document).where(Document.external_id == doc_id))
+        status = "skipped"  # until this run adds something new
+        if document is None:
+            try:
+                parsed = await asyncio.to_thread(parse_file, path)
+            except ParseError as error:
+                await save_failure(session, record, error)
+                raise Permanent(f"parse: {error.reason}") from error
+            await save_document(session, record, parsed)
+            document = await session.scalar(select(Document).where(Document.external_id == doc_id))
+            status = "done"
+    pages = int(document.metadata_.get("pages", 0))
+    task = ctx.get("extract")  # None when there is no extract prompt or no model key
+    note = document.metadata_.get("extract") or {}
+    chunks, problem = ChunkRepository(session), ""
+    if task and (note.get("prompt") != task["version"] or "error" in note):
+        await ctx["pace"].wait()
+        text = await document_text(session, document, task["chars"])
+        result = await extract(
+            ctx["gateway"], task["schema"], task["prompt"], task["version"], document.title, text
         )
-    except Exception as exc:
-        # Extraction failed: document is still chunked and searchable, only then set aside.
-        raise Permanent(f"extract: {exc}") from exc
-
-    try:
-        data = json.loads(reply.text)
-    except json.JSONDecodeError:
-        raise Permanent("extract: no JSON in reply") from None
-
-    from founderdesk.llm.doc_meta import DocMeta
-
-    try:
-        DocMeta(**data)
-    except Exception as exc:
-        raise Permanent(f"extract: validation failed: {exc}") from exc
-
-    # Extraction succeeded: update the document and refresh chunk metadata.
-    record["metadata"] = data
-    await save_document(session, record, parsed)
-    await refresh_metadata(session, document, settings.chunk_strategy)
-
-
-async def ingest_document(ctx, item_id: int) -> None:
-    """One arq job: process one document, deciding done / failed / retry.
-
-    Counts the start in Postgres, runs process(), and on failure decides whether
-    to retry (raise Retry) or set aside for good (Permanent).
-    """
-    from founderdesk.db.ingest_jobs import IngestJobRepository
-
-    settings = get_settings()
-    engine = make_engine(settings)
-    sessionmaker = make_sessionmaker(engine)
-
-    async with sessionmaker() as session:
-        repo = IngestJobRepository(session)
-        item = await repo.get_item(item_id)
-        if item is None or item.status != "queued":
-            return
-
-        item.status = "running"
-        item.attempts = (item.attempts or 0) + 1
-        item.updated_at = datetime.now(UTC)
-        await session.flush()
-
+        await save(session, document, result, task["version"])
+        if result.record is None:  # no record, but the text is still worth searching: go on
+            problem = f"extract: {result.errors[-1][:200]}"
+        else:
+            await chunks.refresh_metadata(document)  # chunks carry a copy of the record
+        status = "done"
+    settings = ctx["settings"]
+    if not await chunks.exists(document.id, settings.chunk_strategy):
+        pieces = chunk_pages(
+            await chunks.pages(document.id),
+            settings.chunk_strategy,
+            settings.chunk_tokens,
+            settings.chunk_overlap,
+        )
+        await chunks.replace(document, settings.chunk_strategy, pieces)
+        status = "done"
+    embedder = ctx.get("embedder")  # None without a key: chunks are stored, not embedded
+    if embedder:
         try:
-            await process(item_id, item.path, session)
-            item.status = "done"
-            await session.commit()
-            logger.info("done item=%s path=%s", item_id, item.path)
-        except Permanent as exc:
+            made = await embed_chunks(
+                session,
+                embedder,
+                settings.chunk_strategy,
+                batch=settings.embed_batch,
+                pace=ctx.get("embed_pace"),
+                document_id=document.id,
+            )
+        except EmbeddingError as error:
+            if error.status in (400, 401, 403, 404):  # a wrong key or model: retrying won't help
+                raise Permanent(f"embed: {error}") from error
+            raise  # 429, 5xx, network: the queue tries again in 30 s
+        status = "done" if made["embedded"] else status
+    if problem:
+        raise Permanent(problem)
+    return status, pages
+
+
+async def ingest_document(ctx: dict, item_id: int) -> str:
+    """The function the worker runs for every queued item. It never loses an item silently."""
+    max_tries = ctx["settings"].ingest_max_tries
+    async with ctx["sessionmaker"]() as session:
+        item = await session.get(IngestItem, item_id)
+        if item is None or item.status not in ("queued", "running"):
+            return "ignored"  # unknown, or finished by an earlier delivery of this same job
+        if item.attempts >= max_tries:  # started that often and never finished: the worker died
             item.status = "failed"
-            item.error = str(exc)
+            item.error = f"gave up: started {item.attempts} times and never finished"
             await session.commit()
-            logger.warning("permanent item=%s path=%s error=%s", item_id, item.path, exc)
-        except Exception as exc:
-            item.status = "queued"
-            item.error = str(exc)
-            await session.commit()
-            delay = 30.0 if item.attempts < 2 else 60.0
-            logger.warning("retry item=%s path=%s error=%s in %ss", item_id, item.path, exc, delay)
-            raise Retry(delay) from None
-        finally:
-            await engine.dispose()
+            return "failed"
+        item.status, item.attempts = "running", item.attempts + 1
+        attempt = item.attempts  # counted in Postgres, so it survives a dead worker
+        await session.commit()
+        try:
+            item.status, item.pages = await process(ctx, session, item)
+            item.error = ""
+        except Permanent as error:  # a poison message: retrying would only waste the queue
+            await session.rollback()
+            item.status, item.error = "failed", str(error)[:500]
+        except Exception as error:
+            await session.rollback()
+            reason = f"{type(error).__name__}: {error}"[:500]
+            if attempt >= max_tries:
+                item.status, item.error = "failed", f"gave up after {attempt} tries: {reason}"
+            else:
+                item.status, item.error = "queued", f"try {attempt} failed: {reason}"
+                await session.commit()
+                logger.warning("item %s will be retried: %s", item_id, reason)
+                raise Retry(delay=attempt * 30) from error  # in 30 s, then 60 s, then give up
+        await session.commit()
+        logger.info("item %s %s", item_id, item.status)
+        return item.status

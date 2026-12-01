@@ -15,6 +15,7 @@ import json
 import random
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -285,51 +286,63 @@ class Manifest:
 
 
 async def fetch_one(
-    url: str,
-    source: str,
-    licence: str,
-    title: str,
     client: httpx.AsyncClient,
+    source: Source,
+    root: Path,
+    raw_dir: Path,
     robots: Robots,
     gate: HostGate,
-    semaphore: asyncio.Semaphore,
-    manifest: Manifest,
-    delay: float,
-    max_concurrency: int,
-    attempts: int = 5,
-) -> Result:
-    """Download one URL politely, resume-safe, with retries."""
+    slots: asyncio.Semaphore,
+    max_attempts: int,
+    sleep: Callable[[float], Awaitable[None]],
+) -> dict:
+    """Download one file politely, resume-safe, with retries."""
+    result = Result(
+        source=source,
+        url=source.url,
+        path=None,
+        status="failed",
+        seconds=0,
+        error="",
+    )
     start = time.monotonic()
-    if manifest.has(source, url):
-        return Result(
-            source=source,
-            url=url,
-            path=None,
-            status="skipped",
-            seconds=time.monotonic() - start,
-        )
-
-    if not await robots.allowed(url):
-        return Result(
-            source=source,
-            url=url,
-            path=None,
-            status="blocked",
-            seconds=time.monotonic() - start,
-        )
+    if not await robots.allowed(source.url):
+        return {"status": "blocked", "path": None, "error": "", "http_status": None}
 
     last_error = ""
     status = "failed"
     path: Path | None = None
-    size = 0
-    sha256 = ""
+    exc: Exception | None = None
 
-    async with semaphore:
-        for attempt in range(attempts):
-            await gate.gate(url)
+    async with slots:
+        for attempt in range(max_attempts):
+            await gate.gate(source.url)
             retry_after: float | None = None
             try:
-                path, size, sha256, retry_after = await _download(url, source, client, attempt)
+                resp = await client.get(
+                    source.url, headers={"User-Agent": USER_AGENT}, timeout=ATTEMPT_TIMEOUT
+                )
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type")
+                name = filename_for(source.url, content_type, source)
+                final_path = root / name
+                part_path = raw_dir / (name + ".part")
+
+                h = hashlib.sha256()
+                total = 0
+                with part_path.open("wb") as f:
+                    async for chunk in resp.aiter_bytes(65536):
+                        total += len(chunk)
+                        if total > MAX_BYTES:
+                            part_path.unlink(missing_ok=True)
+                            raise httpx.HTTPStatusError(
+                                "file too large", request=resp.request, response=resp
+                            )
+                        h.update(chunk)
+                        f.write(chunk)
+                sha256 = h.hexdigest()
+                part_path.rename(final_path)
+
                 status = "downloaded"
                 last_error = ""
                 break
@@ -339,51 +352,35 @@ async def fetch_one(
                 if code in (403, 404):
                     status = "failed"
                     break
-                if code in RETRYABLE and attempt < attempts - 1:
+                if code in RETRYABLE and attempt < max_attempts - 1:
                     wait = backoff_with_jitter(attempt, retry_after)
-                    await asyncio.sleep(min(wait, MAX_WAIT))
+                    await sleep(min(wait, MAX_WAIT))
                     continue
                 status = "failed"
                 break
             except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout, OSError) as exc:
                 last_error = type(exc).__name__
-                if attempt < attempts - 1:
+                if attempt < max_attempts - 1:
                     wait = backoff_with_jitter(attempt, None)
-                    await asyncio.sleep(min(wait, MAX_WAIT))
+                    await sleep(min(wait, MAX_WAIT))
                     continue
                 status = "failed"
                 break
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 last_error = str(exc)
                 status = "failed"
                 break
 
-    if path is not None:
-        manifest.add(
-            ManifestRecord(
-                url=url,
-                source=source,
-                licence=licence,
-                title=title,
-                path=str(path),
-                sha256=sha256,
-                size=size,
-                fetched_at=datetime.now(UTC).isoformat(),
-                status=status,
-            )
-        )
-
-    return Result(
-        source=source,
-        url=url,
-        path=path,
-        status=status,
-        size=size,
-        sha256=sha256,
-        error=last_error,
-        attempts=attempts if status == "failed" else 1,
-        seconds=time.monotonic() - start,
-    )
+    return {
+        "status": status,
+        "path": str(path) if path else None,
+        "error": last_error,
+        "http_status": (
+            exc.response.status_code
+            if "exc" in locals() and isinstance(exc, httpx.HTTPStatusError)
+            else None
+        ),
+    }
 
 
 async def _download(
