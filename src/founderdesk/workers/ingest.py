@@ -32,7 +32,7 @@ from founderdesk.ingest.chunk import chunk_pages
 from founderdesk.ingest.embed import EmbeddingError, TokenPace, build_embedder, embed_chunks
 from founderdesk.ingest.fetch import HostGate, Manifest, Robots, fetch_one
 from founderdesk.ingest.parse import ParseError, parse_file
-from founderdesk.ingest.store import document_id, save_document
+from founderdesk.ingest.store import document_id, save_document, save_failure
 
 logger = logging.getLogger("founderdesk.workers.ingest")
 
@@ -145,6 +145,15 @@ async def process(
     sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
     external_id = document_id(sha)
 
+    record = {
+        "path": item_path,
+        "url": "",
+        "source": "",
+        "licence": "",
+        "title": "",
+        "sha256": sha,
+    }
+
     # Idempotency: find existing document.
     document = await session.scalar(select(Document).where(Document.external_id == external_id))
     if document is None:
@@ -152,17 +161,11 @@ async def process(
         try:
             parsed = parse_file(full_path)
         except ParseError as error:
+            await save_failure(session, record, error)
             raise Permanent(f"parse: {error.reason}") from error
 
         # Store the document.
-        record = {
-            "path": item_path,
-            "url": "",
-            "source": "",
-            "licence": "",
-            "title": parsed.title,
-            "sha256": sha,
-        }
+        record["title"] = parsed.title
         await save_document(session, record, parsed)
 
         # Re-fetch the document now that it is committed, to get its id.
@@ -227,6 +230,73 @@ async def process(
         await save_document(session, record, parsed)
         await refresh_metadata(session, document, settings.chunk_strategy)
 
+    # If document already existed, check if extraction needs to be redone.
+    task = ctx.get("extract") if ctx else None
+    if document is not None and task:
+        note = document.metadata_.get("extract") or {}
+        if note.get("prompt") != task["version"] or "error" in note:
+            # Get pages from database for extraction
+            from founderdesk.db.models import Page
+
+            page_rows = await session.scalars(
+                select(Page).where(Page.document_id == document.id).order_by(Page.page_no)
+            )
+            db_pages = list(page_rows)
+            pages_text = "\n".join(p.text for p in db_pages)
+
+            await pace()
+            prompt_path = Path("prompts/extract_v1.md")
+            if not prompt_path.is_file():
+                raise Permanent("extract: no prompt file")
+            prompt = prompt_path.read_text(encoding="utf-8")
+            gateway = ctx.get("gateway") if ctx else None
+            if gateway is None or gateway.settings is None:
+                from founderdesk.llm.gateway import LLMGateway
+
+                settings = ctx.get("settings") if ctx else None
+                if settings is None:
+                    settings = get_settings()
+                providers = gateway.providers if gateway and gateway.providers else None
+                gateway = LLMGateway(settings, providers=providers)
+            try:
+                reply = await gateway.generate(
+                    [
+                        {"role": "system", "content": prompt},
+                        {"role": "user", "content": pages_text},
+                    ],
+                    response_format={"type": "json_object"},
+                )
+            except Exception as exc:
+                raise Permanent(f"extract: {exc}") from exc
+
+            try:
+                data = json.loads(reply.text)
+            except json.JSONDecodeError:
+                raise Permanent("extract: no JSON in reply") from None
+
+            schema = task.get("schema")
+            if schema is None:
+                from founderdesk.llm.doc_meta import DocMeta
+
+                schema = DocMeta
+            try:
+                schema(**data)
+            except Exception as exc:
+                raise Permanent(f"extract: validation failed: {exc}") from exc
+
+            # Update document metadata
+            document.metadata_ = dict(document.metadata_ or {})
+            document.metadata_["extract"] = {
+                "prompt": task["version"],
+                "schema": getattr(schema, "__name__", "DocMeta"),
+                "chars": task.get("chars", 6000),
+            }
+            document.metadata_ = document.metadata_
+            await session.flush()
+
+            # Refresh chunk metadata
+            await refresh_metadata(session, document, settings.chunk_strategy)
+
     # Embed the document's new chunk texts (idempotent).
     embedder = ctx.get("embedder") if ctx else None
     if embedder is None:
@@ -280,9 +350,23 @@ async def ingest_document(ctx, item_id: int) -> str:
         item.updated_at = datetime.now(UTC)
         await session.flush()
 
+        if item.attempts >= settings.ingest_max_tries:
+            item.status = "failed"
+            item.error = f"gave up: started {item.attempts} times and never finished"
+            await session.commit()
+            return "failed"
+
         try:
             status = await process(item_id, item.path, session, ctx)
             item.status = status
+            # Set pages from document metadata
+            full_path = Path(item.path)
+            if full_path.is_file():
+                sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
+                ext_id = document_id(sha)
+                doc = await session.scalar(select(Document).where(Document.external_id == ext_id))
+                if doc:
+                    item.pages = int(doc.metadata_.get("pages", 0) or 0)
             await session.commit()
             logger.info("done item=%s path=%s status=%s", item_id, item.path, status)
             return status

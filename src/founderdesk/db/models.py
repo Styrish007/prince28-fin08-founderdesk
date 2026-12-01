@@ -170,6 +170,7 @@ class IngestItem(Base):
         String(20), default="queued"
     )  # queued, running, done, skipped, failed
     attempts: Mapped[int] = mapped_column(default=0)
+    pages: Mapped[int] = mapped_column(default=0)  # number of pages in the document
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
