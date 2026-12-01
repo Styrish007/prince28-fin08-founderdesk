@@ -31,11 +31,13 @@ async def replace(session: AsyncSession, document_id: int, strategy: str, pieces
             Chunk(
                 document_id=document_id,
                 strategy=strategy,
+                kind=piece.kind,
                 ordinal=ordinal,
                 tokens=piece.tokens,
                 sha256=piece.sha256,
                 text=piece.text,
                 page_no=piece.page_no,
+                page_end=piece.page_end,
                 headings=piece.headings,
                 metadata_=dict(getattr(piece, "metadata", {}) or {}),
                 parent_id=piece.parent,
@@ -134,3 +136,34 @@ async def refresh_metadata(session: AsyncSession, document: Document, strategy: 
         .values(metadata=meta)
     )
     await session.flush()
+
+
+class ChunkRepository:
+    """Repository-style wrapper around the chunks SQL functions."""
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def replace(self, document: Document, strategy: str, pieces: list) -> None:
+        from founderdesk.db.chunks import replace as _replace
+
+        await _replace(self.session, document.id, strategy, pieces)
+
+    async def exists(self, document_id: int, strategy: str) -> bool:
+        result = await self.session.scalar(
+            select(Chunk)
+            .where(Chunk.document_id == document_id, Chunk.strategy == strategy)
+            .limit(1)
+        )
+        return result is not None
+
+    async def pages(self, document_id: int) -> list[tuple[int, str, list[str]]]:
+        from founderdesk.db.models import Page
+
+        rows = await self.session.scalars(
+            select(Page).where(Page.document_id == document_id).order_by(Page.page_no)
+        )
+        return [(p.page_no, p.text, list(p.headings or [])) for p in rows]
+
+    async def refresh_metadata(self, document: Document, strategy: str) -> None:
+        await refresh_metadata(self.session, document, strategy)

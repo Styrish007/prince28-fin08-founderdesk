@@ -6,6 +6,8 @@ checks what is already in the database: a document is identified by its content 
 After parse and store, the document is chunked (idempotent). Extraction follows: if it
 fails, the document is still chunked and searchable, only then set aside. When extraction
 succeeds on a later retry, chunk metadata is refreshed from the enriched record.
+After chunking, the document is embedded: each new chunk text gets a vector, cached by
+(text, model, size) so it is never embedded twice.
 """
 
 import asyncio
@@ -27,6 +29,7 @@ from founderdesk.db.chunks import replace as replace_chunks
 from founderdesk.db.models import Document
 from founderdesk.db.session import make_engine, make_sessionmaker
 from founderdesk.ingest.chunk import chunk_pages
+from founderdesk.ingest.embed import EmbeddingError, TokenPace, build_embedder, embed_chunks
 from founderdesk.ingest.fetch import HostGate, Manifest, Robots, fetch_one
 from founderdesk.ingest.parse import ParseError, parse_file
 from founderdesk.ingest.store import document_id, save_document
@@ -60,6 +63,21 @@ async def pace() -> None:
     _call_times.append(time.monotonic())
 
 
+class Pace:
+    """At most `per_minute` passes a minute, shared by all jobs of this worker (backpressure)."""
+
+    def __init__(self, per_minute: float, clock=time.monotonic, sleep=asyncio.sleep) -> None:
+        self._gap, self._clock, self._sleep = 60 / per_minute, clock, sleep
+        self._next = 0.0
+
+    async def wait(self) -> None:
+        now = self._clock()
+        delay = max(0.0, self._next - now)
+        self._next = max(now, self._next) + self._gap
+        if delay:
+            await self._sleep(delay)
+
+
 async def get_file(record: dict) -> Path:
     """The file from data/raw/ if it's there; otherwise download it politely."""
     path = Path(record["path"])
@@ -90,8 +108,17 @@ async def get_file(record: dict) -> Path:
         return result.path
 
 
-async def process(item_id: int, item_path: str, session: AsyncSession) -> None:
-    """Get the file, hash it, parse unless the document exists, extract unless current."""
+async def process(
+    item_id: int,
+    item_path: str,
+    session: AsyncSession,
+    ctx: dict | None = None,
+) -> None:
+    """Get the file, hash it, parse unless the document exists, extract unless current.
+
+    After chunking, embed the document's new chunk texts (idempotent). A 429 or timeout
+    from the embedding model is temporary and retried; a 401 or 404 is permanent.
+    """
     # Get the file and hash it to identify the document by content.
     full_path = await get_file(
         {"path": item_path, "url": "", "source": "", "licence": "", "title": ""}
@@ -175,6 +202,27 @@ async def process(item_id: int, item_path: str, session: AsyncSession) -> None:
     await save_document(session, record, parsed)
     await refresh_metadata(session, document, settings.chunk_strategy)
 
+    # Embed the document's new chunk texts (idempotent).
+    embedder = build_embedder(settings)
+    if embedder:
+        try:
+            made = await embed_chunks(
+                session,
+                embedder,
+                settings.chunk_strategy,
+                batch=settings.embed_batch,
+                pace=TokenPace(settings.embed_tpm),
+                document_id=document.id,
+            )
+        except EmbeddingError as error:
+            if error.status in (400, 401, 403, 404):
+                # A wrong key or model: retrying won't help, straight to dead letter.
+                raise Permanent(f"embed: {error}") from error
+            # 429, 5xx, network: the queue tries again in 30 s.
+            raise
+        if made["embedded"]:
+            logger.info("embedded=%s document=%s path=%s", made["embedded"], document.id, item_path)
+
 
 async def ingest_document(ctx, item_id: int) -> None:
     """One arq job: process one document, deciding done / failed / retry.
@@ -200,7 +248,7 @@ async def ingest_document(ctx, item_id: int) -> None:
         await session.flush()
 
         try:
-            await process(item_id, item.path, session)
+            await process(item_id, item.path, session, ctx)
             item.status = "done"
             await session.commit()
             logger.info("done item=%s path=%s", item_id, item.path)

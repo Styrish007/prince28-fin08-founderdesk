@@ -455,3 +455,31 @@ Spot checks (5 per strategy, seed 11). For each: could it answer a question on i
 - The chunk that holds the answer to my question 1: structure chunk 1 (page 1), fixed chunk 1 (page 1). I'd rather show the model the structure chunk because it starts at a heading boundary and reads as a complete unit.
 - I chose the structure strategy because it has only 3 chunks over the limit vs 10 for fixed, and its median (357 tokens) is closer to the 400-token target without cutting sentences mid-way.
 - Chunk size: 400 tokens, because it balances retrieval precision with context — small enough to be focused, large enough to hold a complete paragraph or small table.
+
+## D12 · Embedding models compared
+
+<!-- embeddings:start -->
+| Model @ size | Hit@5 | MRR | Vectors | MB | ms per question | Best score: answerable (median) | unanswerable (max) |
+|---|---|---|---|---|---|---|---|
+| gemini-embedding-001 @ 768 | 33% | 0.25 | 22 | 0.1 | 165 | 0.69 | 0.66 |
+| gemini-embedding-2 @ 768 | 33% | 0.26 | 22 | 0.1 | 156 | 0.73 | 0.73 |
+
+Rank of the first right chunk for every question (- = not in the top 20):
+
+| # | Question | gemini-embedding-001 @ 768 | gemini-embedding-2 @ 768 |
+|---|---|---|---|
+| 1 | What is DPIIT startup recognition and who can apply? | 11 | 9 |
+| 2 | What does the Startup India Seed Fund Scheme give? | 6 | 15 |
+| 3 | What is Section 80-IAC tax exemption for startups? | 17 | 11 |
+| 4 | We are a 1-year-old private limited ed-tech startup in Chennai with Rs | 5 | 10 |
+| 5 | Compare the Startup India Seed Fund Scheme and TANSEED. | 16 | 5 |
+| 6 | How does a company get an incorporation date or CIN number? | 2 | 2 |
+| 7 | What are the benefits of DPIIT recognition for a startup? | 11 | 8 |
+| 8 | How do I apply for DPIIT self-certification compliance? | 1 | 1 |
+| 9 | What is the Startup India portal and what can I find there? | 10 | 6 |
+<!-- embeddings:end -->
+
+- First full run: 22 chunk texts, 2 requests, ~16 seconds. Second run: embedded=0 requests=0 (the cache hit)
+- I chose gemini-embedding-2 at 768 numbers because MRR 0.26 vs 0.25, best unanswerable score 0.73 vs 0.66 (better separation for "I don't know" on Thursday).
+- A question both models got wrong: "Compare the Startup India Seed Fund Scheme and TANSEED." Why: ranks 16 and 5 - neither model finds a chunk that covers both schemes side by side.
+- Best score of my unanswerable question 6: 0.729 / 0.710. Lowest best score of an answerable one: 0.623 / 0.619. The gap is small, so Thursday's refusal threshold needs care.
