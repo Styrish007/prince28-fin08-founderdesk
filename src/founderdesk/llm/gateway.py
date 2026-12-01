@@ -564,6 +564,10 @@ class FakeLLM:
     def script(self, value: list[str]) -> None:
         self.replies = value
 
+    @property
+    def calls(self) -> int:
+        return self.call_count
+
     def set_replies(self, replies: list[str]) -> None:
         self.replies = replies
 

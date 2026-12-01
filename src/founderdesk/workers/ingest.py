@@ -145,7 +145,11 @@ async def process(
         "sha256": "",
     }
 
-    full_path = await get_file(record)
+    try:
+        full_path = await get_file(record)
+    except Permanent as exc:
+        await save_failure(session, record, ParseError("download", str(exc)))
+        raise
     sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
     external_id = document_id(sha)
     record["sha256"] = sha
