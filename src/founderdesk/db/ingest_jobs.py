@@ -170,8 +170,14 @@ class IngestJobRepository:
             for item in items
             if item.status == "failed"
         ]
+        # Determine if all items are terminal
+        terminal_count = counts.get("done", 0) + counts.get("failed", 0) + counts.get("skipped", 0)
+        if total > 0 and terminal_count == total:
+            status = "finished"
+        else:
+            status = job.status if job else "unknown"
         return {
-            "status": job.status if job else "unknown",
+            "status": status,
             "counts": counts,
             "pages": pages or 0,
             "dead_letter": dead_letter,

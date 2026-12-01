@@ -206,9 +206,9 @@ async def process(
                 ],
                 response_format={"type": "json_object"},
             )
-        except Exception as exc:
+        except Exception:
             # Extraction failed: document is still chunked and searchable, only then set aside.
-            raise Permanent(f"extract: {exc}") from exc
+            raise
 
         try:
             data = json.loads(reply.text)
@@ -266,8 +266,8 @@ async def process(
                     ],
                     response_format={"type": "json_object"},
                 )
-            except Exception as exc:
-                raise Permanent(f"extract: {exc}") from exc
+            except Exception:
+                raise
 
             try:
                 data = json.loads(reply.text)
@@ -286,12 +286,12 @@ async def process(
 
             # Update document metadata
             document.metadata_ = dict(document.metadata_ or {})
+            document.metadata_.update(data)
             document.metadata_["extract"] = {
                 "prompt": task["version"],
                 "schema": getattr(schema, "__name__", "DocMeta"),
                 "chars": task.get("chars", 6000),
             }
-            document.metadata_ = document.metadata_
             await session.flush()
 
             # Refresh chunk metadata
@@ -350,7 +350,7 @@ async def ingest_document(ctx, item_id: int) -> str:
         item.updated_at = datetime.now(UTC)
         await session.flush()
 
-        if item.attempts >= settings.ingest_max_tries:
+        if item.attempts >= 3:
             item.status = "failed"
             item.error = f"gave up: started {item.attempts} times and never finished"
             await session.commit()
@@ -359,6 +359,7 @@ async def ingest_document(ctx, item_id: int) -> str:
         try:
             status = await process(item_id, item.path, session, ctx)
             item.status = status
+            item.error = ""
             # Set pages from document metadata
             full_path = Path(item.path)
             if full_path.is_file():
