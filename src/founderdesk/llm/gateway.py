@@ -578,6 +578,8 @@ class FakeLLM:
         if self.fail:
             raise LLMUnavailable("FakeLLM is scripted to fail")
         text = self.replies[min(self.call_count - 1, len(self.replies) - 1)]
+        if isinstance(text, Exception):
+            raise text
         return Reply(text=text, tokens_in=10, tokens_out=5, latency_ms=100)
 
     async def stream(

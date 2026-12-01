@@ -88,7 +88,6 @@ async def get_file(record: dict) -> Path:
             f"download: {record['path']} downloaded by hand: "
             "this file exists only on the laptop that has it"
         )
-
     settings = get_settings()
     async with httpx.AsyncClient(timeout=settings.llm_request_timeout) as client:
         robots = Robots(client)
@@ -124,8 +123,12 @@ async def process(
     After chunking, embed the document's new chunk texts (idempotent). A 429 or timeout
     from the embedding model is temporary and retried; a 401 or 404 is permanent.
 
-    Returns "done" when work was completed, "skipped" when the document already existed.
+    Returns "done" when work was completed, "skipped" when nothing new to do.
     """
+    settings = ctx.get("settings") if ctx else None
+    if settings is None:
+        settings = get_settings()
+
     # Get the file and hash it to identify the document by content.
     item_row = await session.get(IngestItem, item_id)
     via = item_row.via if item_row else "http"
@@ -142,89 +145,87 @@ async def process(
     sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
     external_id = document_id(sha)
 
-    # Idempotency: skip if this document already exists.
-    existing = await session.scalar(select(Document).where(Document.external_id == external_id))
-    if existing is not None:
-        return "skipped"
-
-    # Parse unless the document exists.
-    try:
-        parsed = parse_file(full_path)
-    except ParseError as error:
-        raise Permanent(f"parse: {error.reason}") from error
-
-    # Store the document.
-    record = {
-        "path": item_path,
-        "url": "",
-        "source": "",
-        "licence": "",
-        "title": parsed.title,
-        "sha256": sha,
-    }
-    await save_document(session, record, parsed)
-
-    # Re-fetch the document now that it is committed, to get its id.
+    # Idempotency: find existing document.
     document = await session.scalar(select(Document).where(Document.external_id == external_id))
     if document is None:
-        raise Permanent("chunk: document not found after save")
+        # Parse unless the document exists.
+        try:
+            parsed = parse_file(full_path)
+        except ParseError as error:
+            raise Permanent(f"parse: {error.reason}") from error
 
-    # Chunk the document (idempotent, always runs even if extraction later fails).
-    settings = ctx.get("settings") if ctx else None
-    if settings is None:
-        settings = get_settings()
-    pages = [(p.page_no, p.text, list(p.headings)) for p in parsed.pages]
-    pieces = chunk_pages(
-        pages,
-        strategy=settings.chunk_strategy,
-        size=settings.chunk_tokens,
-        overlap=settings.chunk_overlap,
-    )
-    await replace_chunks(session, document.id, settings.chunk_strategy, pieces)
+        # Store the document.
+        record = {
+            "path": item_path,
+            "url": "",
+            "source": "",
+            "licence": "",
+            "title": parsed.title,
+            "sha256": sha,
+        }
+        await save_document(session, record, parsed)
 
-    # Extract unless its record is current.
-    await pace()
-    prompt_path = Path("prompts/extract_v1.md")
-    if not prompt_path.is_file():
-        raise Permanent("extract: no prompt file")
-    prompt = prompt_path.read_text(encoding="utf-8")
-    gateway = ctx.get("gateway") if ctx else None
-    if gateway is None or gateway.settings is None:
-        from founderdesk.llm.gateway import LLMGateway
+        # Re-fetch the document now that it is committed, to get its id.
+        document = await session.scalar(select(Document).where(Document.external_id == external_id))
+        if document is None:
+            raise Permanent("chunk: document not found after save")
 
-        settings = ctx.get("settings") if ctx else None
-        if settings is None:
-            settings = get_settings()
-        providers = gateway.providers if gateway and gateway.providers else None
-        gateway = LLMGateway(settings, providers=providers)
-    try:
-        reply = await gateway.generate(
-            [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": "\n".join(p.text for p in parsed.pages)},
-            ],
-            response_format={"type": "json_object"},
+        # Chunk the document (always runs).
+        pages = [(p.page_no, p.text, list(p.headings)) for p in parsed.pages]
+        pieces = chunk_pages(
+            pages,
+            strategy=settings.chunk_strategy,
+            size=settings.chunk_tokens,
+            overlap=settings.chunk_overlap,
         )
-    except Exception as exc:
-        # Extraction failed: document is still chunked and searchable, only then set aside.
-        raise Permanent(f"extract: {exc}") from exc
+        await replace_chunks(session, document.id, settings.chunk_strategy, pieces)
 
-    try:
-        data = json.loads(reply.text)
-    except json.JSONDecodeError:
-        raise Permanent("extract: no JSON in reply") from None
+        # Extract unless its record is current.
+        await pace()
+        prompt_path = Path("prompts/extract_v1.md")
+        if not prompt_path.is_file():
+            raise Permanent("extract: no prompt file")
+        prompt = prompt_path.read_text(encoding="utf-8")
+        gateway = ctx.get("gateway") if ctx else None
+        if gateway is None or gateway.settings is None:
+            from founderdesk.llm.gateway import LLMGateway
 
-    from founderdesk.llm.doc_meta import DocMeta
+            settings = ctx.get("settings") if ctx else None
+            if settings is None:
+                settings = get_settings()
+            providers = gateway.providers if gateway and gateway.providers else None
+            gateway = LLMGateway(settings, providers=providers)
+        try:
+            reply = await gateway.generate(
+                [
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": "\n".join(p.text for p in parsed.pages)},
+                ],
+                response_format={"type": "json_object"},
+            )
+        except Exception as exc:
+            # Extraction failed: document is still chunked and searchable, only then set aside.
+            raise Permanent(f"extract: {exc}") from exc
 
-    try:
-        DocMeta(**data)
-    except Exception as exc:
-        raise Permanent(f"extract: validation failed: {exc}") from exc
+        try:
+            data = json.loads(reply.text)
+        except json.JSONDecodeError:
+            raise Permanent("extract: no JSON in reply") from None
 
-    # Extraction succeeded: update the document and refresh chunk metadata.
-    record["metadata"] = data
-    await save_document(session, record, parsed)
-    await refresh_metadata(session, document, settings.chunk_strategy)
+        schema = ctx.get("extract", {}).get("schema") if ctx else None
+        if schema is None:
+            from founderdesk.llm.doc_meta import DocMeta
+
+            schema = DocMeta
+        try:
+            schema(**data)
+        except Exception as exc:
+            raise Permanent(f"extract: validation failed: {exc}") from exc
+
+        # Extraction succeeded: update the document and refresh chunk metadata.
+        record["metadata"] = data
+        await save_document(session, record, parsed)
+        await refresh_metadata(session, document, settings.chunk_strategy)
 
     # Embed the document's new chunk texts (idempotent).
     embedder = ctx.get("embedder") if ctx else None
@@ -248,7 +249,10 @@ async def process(
             raise
         if made["embedded"]:
             logger.info("embedded=%s document=%s path=%s", made["embedded"], document.id, item_path)
-        return "done"
+            return "done"
+        return "skipped"
+
+    return "done"
 
 
 async def ingest_document(ctx, item_id: int) -> str:
