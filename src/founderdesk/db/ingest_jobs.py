@@ -146,7 +146,7 @@ class IngestJobRepository:
             item = IngestItem(
                 job_id=job_id,
                 path=record.get("path", ""),
-                status=record.get("status", "queued"),
+                status="queued",
                 error=record.get("error"),
             )
             self.session.add(item)
