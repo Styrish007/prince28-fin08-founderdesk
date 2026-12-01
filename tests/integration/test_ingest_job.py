@@ -41,7 +41,7 @@ async def world(database_url, tmp_path):
     engine = make_engine(settings)
     sessionmaker = make_sessionmaker(engine)
     async with sessionmaker() as session:
-        for table in (Document, ParseFailure, IngestJob, EmbeddingCache):
+        for table in (IngestItem, Document, ParseFailure, IngestJob, EmbeddingCache):
             await session.execute(table.__table__.delete())
         await session.commit()
     (tmp_path / "fees.md").write_text("# Fee rules\n\nFees change in 2024.", encoding="utf-8")

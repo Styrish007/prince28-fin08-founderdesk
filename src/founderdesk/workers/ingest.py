@@ -113,11 +113,13 @@ async def process(
     item_path: str,
     session: AsyncSession,
     ctx: dict | None = None,
-) -> None:
+) -> str:
     """Get the file, hash it, parse unless the document exists, extract unless current.
 
     After chunking, embed the document's new chunk texts (idempotent). A 429 or timeout
     from the embedding model is temporary and retried; a 401 or 404 is permanent.
+
+    Returns "done" when work was completed, "skipped" when the document already existed.
     """
     # Get the file and hash it to identify the document by content.
     full_path = await get_file(
@@ -129,7 +131,7 @@ async def process(
     # Idempotency: skip if this document already exists.
     existing = await session.scalar(select(Document).where(Document.external_id == external_id))
     if existing is not None:
-        return
+        return "skipped"
 
     # Parse unless the document exists.
     try:
@@ -222,13 +224,16 @@ async def process(
             raise
         if made["embedded"]:
             logger.info("embedded=%s document=%s path=%s", made["embedded"], document.id, item_path)
+        return "done"
 
 
-async def ingest_document(ctx, item_id: int) -> None:
+async def ingest_document(ctx, item_id: int) -> str:
     """One arq job: process one document, deciding done / failed / retry.
 
     Counts the start in Postgres, runs process(), and on failure decides whether
     to retry (raise Retry) or set aside for good (Permanent).
+
+    Returns "done", "skipped", "failed", or "ignored".
     """
     from founderdesk.db.ingest_jobs import IngestJobRepository
 
@@ -240,7 +245,7 @@ async def ingest_document(ctx, item_id: int) -> None:
         repo = IngestJobRepository(session)
         item = await repo.get_item(item_id)
         if item is None or item.status != "queued":
-            return
+            return "ignored"
 
         item.status = "running"
         item.attempts = (item.attempts or 0) + 1
@@ -248,15 +253,17 @@ async def ingest_document(ctx, item_id: int) -> None:
         await session.flush()
 
         try:
-            await process(item_id, item.path, session, ctx)
-            item.status = "done"
+            status = await process(item_id, item.path, session, ctx)
+            item.status = status
             await session.commit()
-            logger.info("done item=%s path=%s", item_id, item.path)
+            logger.info("done item=%s path=%s status=%s", item_id, item.path, status)
+            return status
         except Permanent as exc:
             item.status = "failed"
             item.error = str(exc)
             await session.commit()
             logger.warning("permanent item=%s path=%s error=%s", item_id, item.path, exc)
+            return "failed"
         except Exception as exc:
             item.status = "queued"
             item.error = str(exc)
