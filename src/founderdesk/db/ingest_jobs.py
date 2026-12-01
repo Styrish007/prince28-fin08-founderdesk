@@ -200,3 +200,7 @@ class IngestJobRepository:
             select(IngestItem.id).where(IngestItem.status.in_(["queued", "running"]))
         )
         return list(rows)
+
+
+# Backwards-compatible alias used by Day 12's integration tests.
+IngestRepository = IngestJobRepository

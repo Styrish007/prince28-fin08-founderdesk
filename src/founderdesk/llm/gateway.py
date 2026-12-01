@@ -254,12 +254,16 @@ class LLMGateway:
 
     def __init__(
         self,
-        settings: Settings,
+        settings_or_providers: Settings | list[OpenAICompatProvider],
         record: Recorder | None = None,
         providers: list[OpenAICompatProvider] | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.settings = settings
+        self.settings = (
+            settings_or_providers if isinstance(settings_or_providers, Settings) else None
+        )
         self.record = record
+        self.sleep = sleep
         self.breakers: dict[str, CircuitBreaker] = {}
         self.last_provider: str | None = None
         self.last_model: str | None = None
@@ -267,8 +271,10 @@ class LLMGateway:
 
         if providers is not None:
             self.providers = providers
+        elif isinstance(settings_or_providers, list):
+            self.providers = settings_or_providers
         else:
-            self.providers = self._build_providers(settings)
+            self.providers = self._build_providers(settings_or_providers)
 
         for p in self.providers:
             self.breakers[p.name] = CircuitBreaker(p.name)
@@ -384,7 +390,7 @@ class LLMGateway:
                 if attempt == 0:
                     wait = exc.retry_after or 1.0
                     wait = min(wait, MAX_WAIT)
-                    await asyncio.sleep(wait)
+                    await self.sleep(wait)
                 else:
                     breaker.record_failure(now)
         raise LLMError(last_error or f"{provider.name}: failed", retryable=False)
