@@ -319,9 +319,10 @@ async def process(
             raise
         if made["embedded"]:
             logger.info("embedded=%s document=%s path=%s", made["embedded"], document.id, item_path)
-        return "done"
+            return "done"
+        return "skipped"
 
-    return "done"
+    return "skipped"
 
 
 async def ingest_document(ctx, item_id: int) -> str:

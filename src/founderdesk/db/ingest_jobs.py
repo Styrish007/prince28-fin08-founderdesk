@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from founderdesk.db.models import Chunk, Document, IngestItem, IngestJob, ParseFailure
+from founderdesk.ingest.store import document_id
 
 
 class IngestJobRepository:
@@ -185,8 +186,12 @@ class IngestJobRepository:
 
     async def known_ids(self) -> list[str]:
         """External IDs of all documents known to the database."""
-        rows = await self.session.scalars(select(Document.external_id))
-        return list(rows)
+        doc_rows = await self.session.scalars(select(Document.external_id))
+        fail_rows = await self.session.scalars(select(ParseFailure.sha256))
+        result = list(doc_rows)
+        for sha in fail_rows:
+            result.append(document_id(sha))
+        return result
 
     async def failed_records(self) -> list[dict]:
         """All parse failure records."""
