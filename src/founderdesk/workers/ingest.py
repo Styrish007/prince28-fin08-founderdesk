@@ -130,6 +130,7 @@ async def process(
         settings = get_settings()
 
     did_work = False
+    extraction_done = False
 
     # Get the file and hash it to identify the document by content.
     item_row = await session.get(IngestItem, item_id)
@@ -228,10 +229,11 @@ async def process(
         record["metadata"] = data
         await save_document(session, record, parsed)
         await refresh_metadata(session, document, settings.chunk_strategy)
+        extraction_done = True
 
     # If document already existed, check if extraction needs to be redone.
     task = ctx.get("extract") if ctx else None
-    if document is not None and task:
+    if document is not None and task and not extraction_done:
         note = document.metadata_.get("extract") or {}
         if note.get("prompt") != task["version"] or "error" in note:
             did_work = True
