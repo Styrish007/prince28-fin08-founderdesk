@@ -146,6 +146,7 @@ class IngestJobRepository:
             item = IngestItem(
                 job_id=job_id,
                 path=record.get("path", ""),
+                via=record.get("via", "http"),
                 status="queued",
                 error=record.get("error"),
             )

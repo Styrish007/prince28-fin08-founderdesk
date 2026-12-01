@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from founderdesk.config import get_settings
 from founderdesk.db.chunks import refresh_metadata
 from founderdesk.db.chunks import replace as replace_chunks
-from founderdesk.db.models import Document
+from founderdesk.db.models import Document, IngestItem
 from founderdesk.db.session import make_engine, make_sessionmaker
 from founderdesk.ingest.chunk import chunk_pages
 from founderdesk.ingest.embed import EmbeddingError, TokenPace, build_embedder, embed_chunks
@@ -127,8 +127,17 @@ async def process(
     Returns "done" when work was completed, "skipped" when the document already existed.
     """
     # Get the file and hash it to identify the document by content.
+    item_row = await session.get(IngestItem, item_id)
+    via = item_row.via if item_row else "http"
     full_path = await get_file(
-        {"path": item_path, "url": "", "source": "", "licence": "", "title": ""}
+        {
+            "path": item_path,
+            "url": "",
+            "source": "",
+            "licence": "",
+            "title": "",
+            "via": via,
+        }
     )
     sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
     external_id = document_id(sha)
@@ -161,7 +170,9 @@ async def process(
         raise Permanent("chunk: document not found after save")
 
     # Chunk the document (idempotent, always runs even if extraction later fails).
-    settings = get_settings()
+    settings = ctx.get("settings") if ctx else None
+    if settings is None:
+        settings = get_settings()
     pages = [(p.page_no, p.text, list(p.headings)) for p in parsed.pages]
     pieces = chunk_pages(
         pages,
@@ -178,10 +189,14 @@ async def process(
         raise Permanent("extract: no prompt file")
     prompt = prompt_path.read_text(encoding="utf-8")
     gateway = ctx.get("gateway") if ctx else None
-    if gateway is None:
+    if gateway is None or gateway.settings is None:
         from founderdesk.llm.gateway import LLMGateway
 
-        gateway = LLMGateway(get_settings())
+        settings = ctx.get("settings") if ctx else None
+        if settings is None:
+            settings = get_settings()
+        providers = gateway.providers if gateway and gateway.providers else None
+        gateway = LLMGateway(settings, providers=providers)
     try:
         reply = await gateway.generate(
             [

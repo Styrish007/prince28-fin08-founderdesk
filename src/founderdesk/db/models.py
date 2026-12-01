@@ -165,6 +165,7 @@ class IngestItem(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     job_id: Mapped[str] = mapped_column(String(64), ForeignKey("ingest_jobs.id"), index=True)
     path: Mapped[str] = mapped_column(Text, index=True)
+    via: Mapped[str] = mapped_column(String(20), default="http")  # http, manual
     status: Mapped[str] = mapped_column(
         String(20), default="queued"
     )  # queued, running, done, skipped, failed

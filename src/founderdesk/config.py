@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # Job lock: a job silent for 60 seconds is offered again.
     ingest_job_timeout: int = 60
 
+    # How many times a job may start before it is given up for good.
+    ingest_max_tries: int = 3
+
     # Chunking: fixed windows or structure-aware sections, with token limits.
     chunk_strategy: str = "structure"
     chunk_tokens: int = 400
