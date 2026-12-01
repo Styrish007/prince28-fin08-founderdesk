@@ -129,21 +129,11 @@ async def process(
     if settings is None:
         settings = get_settings()
 
+    did_work = False
+
     # Get the file and hash it to identify the document by content.
     item_row = await session.get(IngestItem, item_id)
     via = item_row.via if item_row else "http"
-    full_path = await get_file(
-        {
-            "path": item_path,
-            "url": "",
-            "source": "",
-            "licence": "",
-            "title": "",
-            "via": via,
-        }
-    )
-    sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
-    external_id = document_id(sha)
 
     record = {
         "path": item_path,
@@ -151,12 +141,21 @@ async def process(
         "source": "",
         "licence": "",
         "title": "",
-        "sha256": sha,
+        "via": via,
+        "sha256": "",
     }
 
-    # Idempotency: find existing document.
+    try:
+        full_path = await get_file(record)
+    except Permanent as exc:
+        await save_failure(session, record, ParseError("download", str(exc)))
+        raise
+    sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
+    external_id = document_id(sha)
+    record["sha256"] = sha
     document = await session.scalar(select(Document).where(Document.external_id == external_id))
     if document is None:
+        did_work = True
         # Parse unless the document exists.
         try:
             parsed = parse_file(full_path)
@@ -235,6 +234,7 @@ async def process(
     if document is not None and task:
         note = document.metadata_.get("extract") or {}
         if note.get("prompt") != task["version"] or "error" in note:
+            did_work = True
             # Get pages from database for extraction
             from founderdesk.db.models import Page
 
@@ -319,10 +319,8 @@ async def process(
             raise
         if made["embedded"]:
             logger.info("embedded=%s document=%s path=%s", made["embedded"], document.id, item_path)
-            return "done"
-        return "skipped"
-
-    return "skipped"
+            did_work = True
+    return "done" if did_work else "skipped"
 
 
 async def ingest_document(ctx, item_id: int) -> str:
