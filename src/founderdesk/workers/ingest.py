@@ -83,6 +83,11 @@ async def get_file(record: dict) -> Path:
     path = Path(record["path"])
     if path.is_file():
         return path
+    if record.get("via") == "manual":
+        raise Permanent(
+            f"download: {record['path']} downloaded by hand: "
+            "this file exists only on the laptop that has it"
+        )
 
     settings = get_settings()
     async with httpx.AsyncClient(timeout=settings.llm_request_timeout) as client:
@@ -172,9 +177,11 @@ async def process(
     if not prompt_path.is_file():
         raise Permanent("extract: no prompt file")
     prompt = prompt_path.read_text(encoding="utf-8")
-    from founderdesk.llm.gateway import LLMGateway
+    gateway = ctx.get("gateway") if ctx else None
+    if gateway is None:
+        from founderdesk.llm.gateway import LLMGateway
 
-    gateway = LLMGateway(get_settings())
+        gateway = LLMGateway(get_settings())
     try:
         reply = await gateway.generate(
             [
@@ -205,7 +212,9 @@ async def process(
     await refresh_metadata(session, document, settings.chunk_strategy)
 
     # Embed the document's new chunk texts (idempotent).
-    embedder = build_embedder(settings)
+    embedder = ctx.get("embedder") if ctx else None
+    if embedder is None:
+        embedder = build_embedder(settings)
     if embedder:
         try:
             made = await embed_chunks(
@@ -244,7 +253,7 @@ async def ingest_document(ctx, item_id: int) -> str:
     async with sessionmaker() as session:
         repo = IngestJobRepository(session)
         item = await repo.get_item(item_id)
-        if item is None or item.status != "queued":
+        if item is None or item.status not in ("queued", "running"):
             return "ignored"
 
         item.status = "running"

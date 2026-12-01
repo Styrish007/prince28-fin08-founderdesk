@@ -556,6 +556,14 @@ class FakeLLM:
         self.last_usage: dict[str, int] | None = None
         self.seen: list[list[dict[str, str]]] = []
 
+    @property
+    def script(self) -> list[str]:
+        return self.replies
+
+    @script.setter
+    def script(self, value: list[str]) -> None:
+        self.replies = value
+
     def set_replies(self, replies: list[str]) -> None:
         self.replies = replies
 

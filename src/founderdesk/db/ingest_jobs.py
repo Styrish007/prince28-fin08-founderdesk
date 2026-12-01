@@ -137,7 +137,7 @@ class IngestJobRepository:
 
     async def create(self, records: list[dict]) -> tuple[str, list[int]]:
         """Create a job and one item per record. Returns (job_id, item_ids)."""
-        job_id = f"job-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}"
+        job_id = f"job-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}"
         job = IngestJob(id=job_id, status="queued", items_total=len(records))
         self.session.add(job)
         await self.session.flush()
