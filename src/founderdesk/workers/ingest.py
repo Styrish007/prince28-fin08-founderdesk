@@ -319,8 +319,7 @@ async def process(
             raise
         if made["embedded"]:
             logger.info("embedded=%s document=%s path=%s", made["embedded"], document.id, item_path)
-            return "done"
-        return "skipped"
+        return "done"
 
     return "done"
 
@@ -352,7 +351,7 @@ async def ingest_document(ctx, item_id: int) -> str:
 
         if item.attempts >= 3:
             item.status = "failed"
-            item.error = f"gave up: started {item.attempts} times and never finished"
+            item.error = f"gave up after {item.attempts} tries: never finished"
             await session.commit()
             return "failed"
 

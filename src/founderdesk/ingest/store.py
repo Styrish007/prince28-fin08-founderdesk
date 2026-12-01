@@ -97,4 +97,3 @@ async def save_failure(session: AsyncSession, record: dict, error: ParseError) -
         },
     )
     await session.execute(stmt)
-    await session.commit()
