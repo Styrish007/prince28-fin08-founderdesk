@@ -455,3 +455,31 @@ Spot checks (5 per strategy, seed 11). For each: could it answer a question on i
 - The chunk that holds the answer to my question 1: structure chunk 1 (page 1), fixed chunk 1 (page 1). I'd rather show the model the structure chunk because it starts at a heading boundary and reads as a complete unit.
 - I chose the structure strategy because it has only 3 chunks over the limit vs 10 for fixed, and its median (357 tokens) is closer to the 400-token target without cutting sentences mid-way.
 - Chunk size: 400 tokens, because it balances retrieval precision with context — small enough to be focused, large enough to hold a complete paragraph or small table.
+
+### D12 · Embeddings
+
+- First full run: 22 chunk texts, 0 requests, 0 min. Second run: embedded=0 requests=0 (the cache hit)
+- Provisional choice: gemini-embedding-001 at 256 numbers; all three models hit@5=100% on the two labeled answerable questions, so the smaller vector wins the tie. Revisit after labeling at least eight answerable questions.
+- No misses among the two labeled answerable questions; seven planned questions still need labels or completion.
+- Best score of unanswerable question 6 (001@768 / embedding-2@768 / 001@256): 0.66 / 0.73 / 0.70. Lowest best answerable score: 0.71 / 0.73 / 0.78.
+
+### One thing that went wrong today, and how I fixed it
+
+- The first embedding run found the database migration already stamped without the chunk metadata columns. Added a follow-up migration and reran; all 22 vectors were already cached.
+
+## D12 · Embedding models compared
+
+<!-- embeddings:start -->
+| Model @ size | Hit@5 | MRR | Vectors | MB | ms per question | Best score: answerable (median) | unanswerable (max) |
+|---|---|---|---|---|---|---|---|
+| gemini-embedding-001 @ 768 | 100% | 1.00 | 22 | 0.1 | 333 | 0.77 | 0.66 |
+| gemini-embedding-2 @ 768 | 100% | 0.75 | 22 | 0.1 | 232 | 0.77 | 0.73 |
+| gemini-embedding-001 @ 256 | 100% | 1.00 | 22 | 0.0 | 149 | 0.82 | 0.70 |
+
+Rank of the first right chunk for every question (- = not in the top 20):
+
+| # | Question | gemini-embedding-001 @ 768 | gemini-embedding-2 @ 768 | gemini-embedding-001 @ 256 |
+|---|---|---|---|---|
+| 1 | What is DPIIT startup recognition and who can apply? | 1 | 1 | 1 |
+| 2 | What is Section 80-IAC tax exemption for startups? | 1 | 2 | 1 |
+<!-- embeddings:end -->

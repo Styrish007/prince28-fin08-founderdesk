@@ -1,0 +1,10 @@
+{"q": "What is DPIIT startup recognition and who can apply?", "expect": [{"doc": "Company Age", "page": 1}]}
+{"q": "What does the Startup India Seed Fund Scheme give?", "expect": [{"doc": "TODO: part of the file name or title", "page": 1}]}
+{"q": "What is Section 80-IAC tax exemption for startups?", "expect": [{"doc": "Company Age", "page": 2}]}
+{"q": "We are a 1-year-old private limited ed-tech startup in Chennai with Rs 5 lakh revenue and no outside funding. Which central and Tamil Nadu schemes can we apply to now?", "expect": [{"doc": "TODO: part of the file name or title", "page": 1}]}
+{"q": "Compare the Startup India Seed Fund Scheme and TANSEED.", "expect": [{"doc": "TODO: part of the file name or title", "page": 1}]}
+{"q": "Will an investor fund my startup?", "expect": []}
+{"q": "TODO: question 7 from docs/QUESTIONS.md", "expect": [{"doc": "TODO", "page": 1}]}
+{"q": "TODO: question 8 from docs/QUESTIONS.md", "expect": [{"doc": "TODO", "page": 1}]}
+{"q": "TODO: question 9 from docs/QUESTIONS.md", "expect": [{"doc": "TODO", "page": 1}]}
+{"q": "TODO: question 10 from docs/QUESTIONS.md", "expect": [{"doc": "TODO", "page": 1}]}
