@@ -429,9 +429,10 @@ Model calls made now: 20
 - save_document wasn't idempotent — re-running created duplicate key errors. Added external_id check to skip or update existing documents.
 
 <!-- chunks:start -->
-| Strategy | Chunks | Median | p10 | p90 | Tiny | Over limit | Duplicates | Top document | Top chunks |
+| Strategy | Chunks | Median | p10 | p90 | Tiny | Over limit |
+| Duplicates | Top document | Top chunks |
 |---|---|---|---|---|---|---|---|---|---|
-| structure | 22 | 357 | 174 | 400 | 1 | 3 | 0 | f-297c1ec50101ede24511 | 11 |
+| structure | 107 | 334 | 101 | 414 | 2 | 33 | 0 | f-4fda836ef848196f5353 | 71 |
 | fixed | 20 | 386 | 265 | 457 | 0 | 10 | 0 | f-297c1ec50101ede24511 | 11 |
 <!-- chunks:end -->
 
@@ -472,14 +473,20 @@ Spot checks (5 per strategy, seed 11). For each: could it answer a question on i
 <!-- embeddings:start -->
 | Model @ size | Hit@5 | MRR | Vectors | MB | ms per question | Best score: answerable (median) | unanswerable (max) |
 |---|---|---|---|---|---|---|---|
-| gemini-embedding-001 @ 768 | 100% | 1.00 | 22 | 0.1 | 333 | 0.77 | 0.66 |
-| gemini-embedding-2 @ 768 | 100% | 0.75 | 22 | 0.1 | 232 | 0.77 | 0.73 |
-| gemini-embedding-001 @ 256 | 100% | 1.00 | 22 | 0.0 | 149 | 0.82 | 0.70 |
+| gemini-embedding-001 @ 768 | 67% | 0.67 | 107 | 0.3 | 165 | 0.74 | 0.66 |
+| gemini-embedding-2 @ 768 | 67% | 0.61 | 107 | 0.3 | 279 | 0.78 | 0.73 |
 
 Rank of the first right chunk for every question (- = not in the top 20):
 
-| # | Question | gemini-embedding-001 @ 768 | gemini-embedding-2 @ 768 | gemini-embedding-001 @ 256 |
-|---|---|---|---|---|
-| 1 | What is DPIIT startup recognition and who can apply? | 1 | 1 | 1 |
-| 2 | What is Section 80-IAC tax exemption for startups? | 1 | 2 | 1 |
+| # | Question | gemini-embedding-001 @ 768 | gemini-embedding-2 @ 768 |
+|---|---|---|---|
+| 1 | What is DPIIT startup recognition and who can apply? | 1 | 1 |
+| 2 | What does the Startup India Seed Fund Scheme give? | 19 | - |
+| 3 | What is Section 80-IAC tax exemption for startups? | 1 | 2 |
+| 4 | We are a 1-year-old private limited ed-tech startup in Chennai with Rs | - | - |
+| 5 | Compare the Startup India Seed Fund Scheme and TANSEED. | - | - |
+| 6 | What is the Startup India Learning Program? | 1 | 1 |
+| 7 | What happens if a startup's application is marked incomplete? | 1 | 1 |
+| 8 | What happens after a patent application is received by the Patent Offi | 1 | 1 |
+| 9 | What are Exit Avenues for a startup? | 1 | 1 |
 <!-- embeddings:end -->
